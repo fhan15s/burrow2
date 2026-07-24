@@ -1,0 +1,332 @@
+import { useEffect, useRef, useState, useCallback } from "react";
+import { useEditor, EditorContent } from "@tiptap/react";
+import { BubbleMenu } from "@tiptap/react/menus";
+import { Mark } from "@tiptap/core";
+import StarterKit from "@tiptap/starter-kit";
+import Highlight from "@tiptap/extension-highlight";
+
+const API = `http://${window.location.hostname}:3001`;
+
+const todayStr = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+// "YYYY-MM-DD" parsed as local calendar date — new Date(string) parses as UTC
+// and can render as the wrong day depending on timezone.
+const headingForDate = (dateStr) => {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+};
+
+// Dark Cosmos palette — self-contained, not part of THEMES
+const C = {
+  bg: "#0a0e1a",
+  ink: "#e8e6f0",
+  inkFaint: "#8b8aa8",
+  accent: "#a78bfa",
+  accentDim: "#6d6a99",
+  border: "rgba(167,139,250,0.18)",
+  highlight: "rgba(167,139,250,0.28)",
+};
+
+const navBtnStyle = {
+  fontFamily: "'JetBrains Mono',monospace", fontSize: 10, letterSpacing: "0.08em", textTransform: "uppercase",
+  padding: "5px 10px", borderRadius: 5, cursor: "pointer",
+  border: `1px solid ${C.border}`, background: "transparent", color: C.inkFaint,
+};
+
+// Renders as raw HTML in entry content, so anchors persist across reloads for free.
+const RabbitHoleAnchor = Mark.create({
+  name: "rabbitHoleAnchor",
+  addAttributes() {
+    return { rabbitHoleId: { default: null } };
+  },
+  parseHTML() {
+    return [{ tag: "span[data-rabbit-hole-id]", getAttrs: (el) => ({ rabbitHoleId: el.getAttribute("data-rabbit-hole-id") }) }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["span", { "data-rabbit-hole-id": HTMLAttributes.rabbitHoleId, class: "rh-anchor" }, 0];
+  },
+});
+
+export default function JournalEditor({ onOpenRabbitHole, onRabbitHoleCreated }) {
+  const [entryId, setEntryId] = useState(null);
+  const [saveState, setSaveState] = useState("idle"); // idle | dirty | saving | saved
+  const [activeDate, setActiveDate] = useState(todayStr());
+  const [contentsOpen, setContentsOpen] = useState(false);
+  const [entries, setEntries] = useState([]);
+  const dirtyRef = useRef(false);
+  const debounceRef = useRef(null);
+  const intervalRef = useRef(null);
+  const onOpenRabbitHoleRef = useRef(onOpenRabbitHole);
+  useEffect(() => { onOpenRabbitHoleRef.current = onOpenRabbitHole; }, [onOpenRabbitHole]);
+
+  const editor = useEditor({
+    extensions: [StarterKit, Highlight, RabbitHoleAnchor],
+    content: "",
+    editorProps: {
+      attributes: { class: "journal-prose" },
+      handleClick: (view, pos, event) => {
+        const anchorEl = event.target.closest?.("[data-rabbit-hole-id]");
+        if (!anchorEl) return false;
+        onOpenRabbitHoleRef.current?.(anchorEl.getAttribute("data-rabbit-hole-id"));
+        return true;
+      },
+    },
+    onUpdate: () => {
+      dirtyRef.current = true;
+      setSaveState("dirty");
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      debounceRef.current = setTimeout(() => save(), 2000);
+    },
+  });
+
+  const save = useCallback(async () => {
+    if (!dirtyRef.current || !editor || !entryId) return;
+    dirtyRef.current = false;
+    setSaveState("saving");
+    try {
+      await fetch(`${API}/journal/entries/${entryId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: editor.getHTML() }),
+      });
+      setSaveState("saved");
+    } catch {
+      dirtyRef.current = true; // retry on next interval/blur
+      setSaveState("dirty");
+    }
+  }, [editor, entryId]);
+
+  // load (or, for today only, create) activeDate's entry, then push its content
+  // into the editor once both are ready. Past dates only reach here via Contents,
+  // which only lists entries that already exist, so a 404 there is unexpected —
+  // leave the editor empty rather than creating a stray past-dated entry.
+  useEffect(() => {
+    if (!editor || contentsOpen) return;
+    let cancelled = false;
+    (async () => {
+      const date = activeDate;
+      let entry = null;
+      const res = await fetch(`${API}/journal/entries/${date}`);
+      if (res.status === 404) {
+        if (date === todayStr()) {
+          const created = await fetch(`${API}/journal/entries`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ date }),
+          });
+          entry = await created.json();
+          // StrictMode double-mount: the losing POST 400s on UNIQUE(date) — use the row the winner created
+          if (!created.ok || !entry.id) entry = await (await fetch(`${API}/journal/entries/${date}`)).json();
+        }
+      } else {
+        entry = await res.json();
+      }
+      if (cancelled) return;
+      editor.commands.setContent(entry?.content || "");
+      dirtyRef.current = false;
+      setSaveState("idle");
+      setEntryId(entry?.id || null);
+    })();
+    return () => { cancelled = true; };
+  }, [editor, activeDate, contentsOpen]);
+
+  // periodic save while dirty; cleanup also flushes on unmount (view switch)
+  // so dirty content isn't lost — fetch completes fine after unmount, and
+  // save() no-ops unless dirty.
+  useEffect(() => {
+    intervalRef.current = setInterval(() => save(), 10000);
+    return () => { clearInterval(intervalRef.current); save(); };
+  }, [save]);
+
+  useEffect(() => () => { if (debounceRef.current) clearTimeout(debounceRef.current); }, []);
+
+  // Contents view: fetch on open, oldest-first (server returns DESC).
+  useEffect(() => {
+    if (!contentsOpen) return;
+    let cancelled = false;
+    fetch(`${API}/journal/entries`).then(r => r.json()).then(rows => {
+      if (!cancelled) setEntries(rows.slice().reverse());
+    });
+    return () => { cancelled = true; };
+  }, [contentsOpen]);
+
+  const openContents = async () => {
+    await save();
+    setContentsOpen(true);
+  };
+
+  const goToNewDay = async () => {
+    await save(); // flush pending edits before switching entries, same as openContents
+    const date = todayStr();
+    const res = await fetch(`${API}/journal/entries/${date}`);
+    if (res.status === 404) {
+      await fetch(`${API}/journal/entries`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ date }),
+      });
+    }
+    setActiveDate(date);
+    setContentsOpen(false);
+  };
+
+  const handleStartRabbitHole = async () => {
+    if (!editor || !entryId) return;
+    const { from, to } = editor.state.selection;
+    const selectedText = editor.state.doc.textBetween(from, to, " ").trim();
+    if (!selectedText) return;
+    const holeId = crypto.randomUUID();
+    try {
+      await fetch(`${API}/rabbit-holes/save`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: holeId, folder_id: null, title: selectedText.slice(0, 80), description: `Spawned from journal entry ${todayStr()}` }),
+      });
+      await fetch(`${API}/rabbit-holes/${holeId}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ notes: [{ id: crypto.randomUUID(), text: selectedText, done: false, createdAt: Date.now() }] }),
+      });
+      await fetch(`${API}/journal/entries/${entryId}/rabbit-holes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rabbit_hole_id: holeId, anchor_text: selectedText, position: from }),
+      });
+      editor.chain().focus().setMark("rabbitHoleAnchor", { rabbitHoleId: holeId }).run();
+      // Flush the anchored HTML now — navigating away unmounts us and kills the debounce/interval.
+      dirtyRef.current = true;
+      await save();
+      onRabbitHoleCreated?.();
+      onOpenRabbitHole?.(holeId);
+    } catch (err) {
+      console.error("failed to start rabbit hole", err);
+    }
+  };
+
+  if (!editor) return null;
+
+  return (
+    <div className="journal-editor" style={{ height: "100%", overflowY: "auto", background: C.bg, display: "flex", justifyContent: "center", padding: "40px 20px 100px" }}>
+      <style>{`
+        .journal-editor .ProseMirror {
+          outline: none;
+          min-height: 400px;
+          caret-color: ${C.accent};
+        }
+        .journal-editor .ProseMirror p { margin: 0 0 1em; }
+        .journal-editor mark {
+          background: ${C.highlight};
+          color: inherit;
+          border-radius: 3px;
+          padding: 0 2px;
+        }
+        .journal-editor .rh-anchor {
+          text-decoration: underline dotted ${C.accent};
+          text-underline-offset: 3px;
+          background: rgba(251,146,60,0.12);
+          cursor: pointer;
+        }
+        .journal-editor .rh-anchor:hover {
+          background: rgba(251,146,60,0.22);
+        }
+      `}</style>
+      {!contentsOpen && (
+        <BubbleMenu editor={editor} shouldShow={({ editor, state }) => !state.selection.empty && !editor.isActive("rabbitHoleAnchor")}>
+          <button
+            onClick={handleStartRabbitHole}
+            style={{
+              fontFamily: "'JetBrains Mono',monospace", fontSize: 11, letterSpacing: "0.03em",
+              padding: "6px 12px", borderRadius: 999, cursor: "pointer",
+              border: `1px solid ${C.accent}`, background: C.bg, color: C.accent,
+            }}
+          >
+            Start rabbit hole
+          </button>
+        </BubbleMenu>
+      )}
+      <div style={{ width: "100%", maxWidth: "68ch" }}>
+        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 18 }}>
+          <div style={{ fontFamily: "'Newsreader',serif", fontStyle: "italic", fontSize: 26, color: C.ink }}>
+            {contentsOpen ? "Table of Contents" : headingForDate(activeDate)}
+          </div>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 14 }}>
+            {!contentsOpen && (
+              <div style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: 10, letterSpacing: "0.08em", color: C.inkFaint, textTransform: "uppercase" }}>
+                {saveState === "saving" && "saving…"}
+                {saveState === "saved" && "saved"}
+                {saveState === "dirty" && "unsaved"}
+              </div>
+            )}
+            <button onClick={openContents} style={navBtnStyle}>Contents</button>
+            <button onClick={goToNewDay} style={navBtnStyle}>New Day</button>
+          </div>
+        </div>
+
+        {contentsOpen ? (
+          <div>
+            {entries.map(entry => (
+              <div
+                key={entry.id}
+                onClick={() => { setActiveDate(entry.date); setContentsOpen(false); }}
+                title={entry.summary || undefined}
+                style={{
+                  display: "flex", gap: 16, padding: "10px 4px", cursor: "pointer",
+                  borderBottom: `1px solid ${C.border}`,
+                }}
+                onMouseEnter={e => { e.currentTarget.style.background = "rgba(167,139,250,0.06)"; }}
+                onMouseLeave={e => { e.currentTarget.style.background = "transparent"; }}
+              >
+                <div style={{ fontFamily: "'JetBrains Mono',monospace", fontSize: 12, color: C.inkFaint, whiteSpace: "nowrap" }}>
+                  {entry.date}
+                </div>
+                <div style={{ fontFamily: "'Newsreader',serif", fontSize: 16, color: C.ink }}>
+                  {entry.title || headingForDate(entry.date)}
+                </div>
+              </div>
+            ))}
+            {entries.length === 0 && (
+              <div style={{ fontFamily: "'Newsreader',serif", fontStyle: "italic", color: C.inkFaint }}>No entries yet.</div>
+            )}
+          </div>
+        ) : (
+        <>
+        <div style={{ display: "flex", gap: 6, marginBottom: 16 }}>
+          {[
+            ["bold", "B", () => editor.chain().focus().toggleBold().run()],
+            ["italic", "I", () => editor.chain().focus().toggleItalic().run()],
+            ["highlight", "H", () => editor.chain().focus().toggleHighlight().run()],
+          ].map(([mark, label, run]) => (
+            <button
+              key={mark}
+              onClick={run}
+              style={{
+                width: 30, height: 30, borderRadius: 5, cursor: "pointer",
+                fontFamily: mark === "italic" ? "'Newsreader',serif" : "'JetBrains Mono',monospace",
+                fontStyle: mark === "italic" ? "italic" : "normal",
+                fontWeight: mark === "bold" ? 700 : 400,
+                fontSize: 13,
+                border: `1px solid ${editor.isActive(mark) ? C.accent : C.border}`,
+                background: editor.isActive(mark) ? "rgba(167,139,250,0.16)" : "transparent",
+                color: editor.isActive(mark) ? C.accent : C.inkFaint,
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div
+          onBlur={save}
+          style={{ fontFamily: "'Newsreader',serif", fontSize: 19, lineHeight: 1.75, color: C.ink }}
+        >
+          <EditorContent editor={editor} />
+        </div>
+        </>
+        )}
+      </div>
+    </div>
+  );
+}

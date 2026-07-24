@@ -1,0 +1,5 @@
+{
+  "watch": ["server.cjs", "rabbitHoles.cjs", "folderSearch.cjs"],
+  "ext": "cjs,js,json",
+  "ignore": ["src/*", "node_modules/*"]
+}
